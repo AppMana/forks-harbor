@@ -1,0 +1,12 @@
+diff --git a/registry/storage/driver/s3-aws/s3_test.go b/registry/storage/driver/s3-aws/s3_test.go
+index 20f4a6f..2821020 100644
+--- a/registry/storage/driver/s3-aws/s3_test.go
++++ b/registry/storage/driver/s3-aws/s3_test.go
+@@ -96,6 +96,7 @@ func init() {
+ 			driverName + "-test",
+ 			objectACL,
+ 			sessionToken,
++			1,
+ 		}
+ 
+ 		return New(parameters)

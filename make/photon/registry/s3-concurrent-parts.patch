@@ -1,0 +1,229 @@
+diff --git a/registry/storage/driver/s3-aws/s3.go b/registry/storage/driver/s3-aws/s3.go
+index 8320250..afbd2ff 100644
+--- a/registry/storage/driver/s3-aws/s3.go
++++ b/registry/storage/driver/s3-aws/s3.go
+@@ -24,6 +24,7 @@ import (
+ 	"sort"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/aws/aws-sdk-go/aws"
+@@ -103,6 +104,9 @@ type DriverParameters struct {
+ 	UserAgent                   string
+ 	ObjectACL                   string
+ 	SessionToken                string
++	// MultipartUploadMaxConcurrency is how many parts of one upload are sent
++	// to S3 at once while the writer reads on.
++	MultipartUploadMaxConcurrency int64
+ }
+ 
+ func init() {
+@@ -151,6 +155,8 @@ type driver struct {
+ 	RootDirectory               string
+ 	StorageClass                string
+ 	ObjectACL                   string
++
++	MultipartUploadMaxConcurrency int64
+ }
+ 
+ type baseEmbed struct {
+@@ -293,6 +299,13 @@ func FromParameters(parameters map[string]interface{}) (*Driver, error) {
+ 		return nil, err
+ 	}
+ 
++	// Each part in flight holds a chunksize buffer, besides the two the writer
++	// fills; the default keeps one part in flight, as upstream.
++	multipartUploadMaxConcurrency, err := getParameterAsInt64(parameters, "multipartuploadmaxconcurrency", 1, 1, math.MaxInt32)
++	if err != nil {
++		return nil, err
++	}
++
+ 	// Amazon S3 copies at most 5 GiB with one PUT Object - Copy, but other
+ 	// backends copy any size server-side; the operator sets the threshold
+ 	// their backend supports.
+@@ -366,6 +379,7 @@ func FromParameters(parameters map[string]interface{}) (*Driver, error) {
+ 		fmt.Sprint(userAgent),
+ 		objectACL,
+ 		fmt.Sprint(sessionToken),
++		multipartUploadMaxConcurrency,
+ 	}
+ 
+ 	return New(params)
+@@ -492,6 +506,8 @@ func New(params DriverParameters) (*Driver, error) {
+ 		RootDirectory:               params.RootDirectory,
+ 		StorageClass:                params.StorageClass,
+ 		ObjectACL:                   params.ObjectACL,
++
++		MultipartUploadMaxConcurrency: params.MultipartUploadMaxConcurrency,
+ 	}
+ 
+ 	return &Driver{
+@@ -1110,6 +1126,9 @@ func (d *driver) getStorageClass() *string {
+ // part is at least as large as the chunksize, so the multipart upload could be
+ // cleanly resumed in the future. This is violated if Close is called after less
+ // than a full chunk is written.
++//
++// Up to MultipartUploadMaxConcurrency full parts upload at once while Write
++// reads on; Close, Commit and Cancel wait for them.
+ type writer struct {
+ 	driver      *driver
+ 	key         string
+@@ -1121,6 +1140,12 @@ type writer struct {
+ 	closed      bool
+ 	committed   bool
+ 	cancelled   bool
++
++	slots     chan struct{}
++	uploads   sync.WaitGroup
++	mu        sync.Mutex
++	uploading int
++	uploadErr error
+ }
+ 
+ func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
+@@ -1134,6 +1159,7 @@ func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver
+ 		uploadID: uploadID,
+ 		parts:    parts,
+ 		size:     size,
++		slots:    make(chan struct{}, d.MultipartUploadMaxConcurrency),
+ 	}
+ }
+ 
+@@ -1152,9 +1178,13 @@ func (w *writer) Write(p []byte) (int, error) {
+ 		return 0, fmt.Errorf("already cancelled")
+ 	}
+ 
++	if err := w.waitIfFailed(); err != nil {
++		return 0, err
++	}
++
+ 	// If the last written part is smaller than minChunkSize, we need to make a
+ 	// new multipart upload :sadface:
+-	if len(w.parts) > 0 && int(*w.parts[len(w.parts)-1].Size) < minChunkSize {
++	if w.lastPartTooSmall() {
+ 		var completedUploadedParts completedParts
+ 		for _, part := range w.parts {
+ 			completedUploadedParts = append(completedUploadedParts, &s3.CompletedPart{
+@@ -1279,7 +1309,11 @@ func (w *writer) Close() error {
+ 		return fmt.Errorf("already closed")
+ 	}
+ 	w.closed = true
+-	return w.flushPart()
++	err := w.flushPart()
++	if waitErr := w.wait(); err == nil {
++		err = waitErr
++	}
++	return err
+ }
+ 
+ func (w *writer) Cancel() error {
+@@ -1289,6 +1323,7 @@ func (w *writer) Cancel() error {
+ 		return fmt.Errorf("already committed")
+ 	}
+ 	w.cancelled = true
++	w.wait()
+ 	_, err := w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
+ 		Bucket:   aws.String(w.driver.Bucket),
+ 		Key:      aws.String(w.key),
+@@ -1306,6 +1341,9 @@ func (w *writer) Commit() error {
+ 		return fmt.Errorf("already cancelled")
+ 	}
+ 	err := w.flushPart()
++	if waitErr := w.wait(); err == nil {
++		err = waitErr
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -1354,23 +1392,73 @@ func (w *writer) flushPart() error {
+ 		w.pendingPart = nil
+ 	}
+ 
+-	partNumber := aws.Int64(int64(len(w.parts) + 1))
+-	resp, err := w.driver.S3.UploadPart(&s3.UploadPartInput{
+-		Bucket:     aws.String(w.driver.Bucket),
+-		Key:        aws.String(w.key),
+-		PartNumber: partNumber,
+-		UploadId:   aws.String(w.uploadID),
+-		Body:       bytes.NewReader(w.readyPart),
+-	})
+-	if err != nil {
+-		return err
+-	}
+-	w.parts = append(w.parts, &s3.Part{
+-		ETag:       resp.ETag,
+-		PartNumber: partNumber,
+-		Size:       aws.Int64(int64(len(w.readyPart))),
+-	})
++	w.slots <- struct{}{}
++	w.mu.Lock()
++	if w.uploadErr != nil {
++		w.mu.Unlock()
++		<-w.slots
++		return w.uploadErr
++	}
++	partNumber := aws.Int64(int64(len(w.parts) + w.uploading + 1))
++	w.uploading++
++	w.mu.Unlock()
++	part := w.readyPart
++	w.uploads.Add(1)
++	go func() {
++		defer w.uploads.Done()
++		defer func() { <-w.slots }()
++		resp, err := w.driver.S3.UploadPart(&s3.UploadPartInput{
++			Bucket:     aws.String(w.driver.Bucket),
++			Key:        aws.String(w.key),
++			PartNumber: partNumber,
++			UploadId:   aws.String(w.uploadID),
++			Body:       bytes.NewReader(part),
++		})
++		w.mu.Lock()
++		defer w.mu.Unlock()
++		w.uploading--
++		if err != nil {
++			if w.uploadErr == nil {
++				w.uploadErr = err
++			}
++			return
++		}
++		w.parts = append(w.parts, &s3.Part{
++			ETag:       resp.ETag,
++			PartNumber: partNumber,
++			Size:       aws.Int64(int64(len(part))),
++		})
++	}()
+ 	w.readyPart = w.pendingPart
+ 	w.pendingPart = nil
+ 	return nil
+ }
++
++// wait returns once no part is uploading, with the parts in order and the
++// first upload error.
++func (w *writer) wait() error {
++	w.uploads.Wait()
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	sort.Slice(w.parts, func(i, j int) bool { return *w.parts[i].PartNumber < *w.parts[j].PartNumber })
++	return w.uploadErr
++}
++
++// waitIfFailed returns a failed part's error, once its upload has settled.
++func (w *writer) waitIfFailed() error {
++	w.mu.Lock()
++	failed := w.uploadErr != nil
++	w.mu.Unlock()
++	if !failed {
++		return nil
++	}
++	return w.wait()
++}
++
++// lastPartTooSmall reports whether the upload being resumed ends in a part
++// below the S3 minimum. Parts finish out of order, but only full ones do.
++func (w *writer) lastPartTooSmall() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return len(w.parts) > 0 && int(*w.parts[len(w.parts)-1].Size) < minChunkSize
++}
