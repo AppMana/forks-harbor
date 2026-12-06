@@ -1,0 +1,16 @@
+diff --git a/registry/storage/driver/s3-aws/s3.go b/registry/storage/driver/s3-aws/s3.go
+index 5f2dd75..8320250 100644
+--- a/registry/storage/driver/s3-aws/s3.go
++++ b/registry/storage/driver/s3-aws/s3.go
+@@ -293,7 +293,10 @@ func FromParameters(parameters map[string]interface{}) (*Driver, error) {
+ 		return nil, err
+ 	}
+ 
+-	multipartCopyThresholdSize, err := getParameterAsInt64(parameters, "multipartcopythresholdsize", defaultMultipartCopyThresholdSize, 0, maxChunkSize)
++	// Amazon S3 copies at most 5 GiB with one PUT Object - Copy, but other
++	// backends copy any size server-side; the operator sets the threshold
++	// their backend supports.
++	multipartCopyThresholdSize, err := getParameterAsInt64(parameters, "multipartcopythresholdsize", defaultMultipartCopyThresholdSize, 0, math.MaxInt64)
+ 	if err != nil {
+ 		return nil, err
+ 	}
