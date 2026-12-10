@@ -13,14 +13,17 @@ COPY make/photon/registry/s3-copy-threshold_test.go /tmp/s3-copy-threshold_test.
 COPY make/photon/registry/s3-concurrent-parts.patch /tmp/s3-concurrent-parts.patch
 COPY make/photon/registry/s3-concurrent-parts-upstream-test.patch /tmp/s3-concurrent-parts-upstream-test.patch
 COPY make/photon/registry/s3-concurrent-parts_test.go /tmp/s3-concurrent-parts_test.go
-RUN go mod download && go mod verify && go mod vendor \
- && git apply /tmp/lego-dns-truncation.patch \
- && cp /tmp/lego-dns-truncation_test.go vendor/github.com/xenolf/lego/acme/appmana_dns_test.go \
+COPY make/photon/registry/s3-tracing.patch /tmp/s3-tracing.patch
+RUN go mod download && go mod verify \
  && git apply /tmp/s3-copy-threshold.patch \
  && cp /tmp/s3-copy-threshold_test.go registry/storage/driver/s3-aws/appmana_copy_threshold_test.go \
  && git apply /tmp/s3-concurrent-parts.patch /tmp/s3-concurrent-parts-upstream-test.patch \
- && cp /tmp/s3-concurrent-parts_test.go registry/storage/driver/s3-aws/appmana_concurrent_parts_test.go
-RUN go test -p 2 -timeout 30s github.com/xenolf/lego/acme \
+ && cp /tmp/s3-concurrent-parts_test.go registry/storage/driver/s3-aws/appmana_concurrent_parts_test.go \
+ && git apply /tmp/s3-tracing.patch \
+ && go mod vendor \
+ && git apply /tmp/lego-dns-truncation.patch \
+ && cp /tmp/lego-dns-truncation_test.go vendor/github.com/xenolf/lego/acme/appmana_dns_test.go \
+ && go test -p 2 -timeout 30s github.com/xenolf/lego/acme ./internal/storagetrace \
  && go test -p 2 -timeout 120s -run '^TestAppmana' ./registry/storage/driver/s3-aws
 RUN go build -p 2 -tags include_oss,include_gcs -trimpath -ldflags='-s -w -X github.com/docker/distribution/version.Version=2.8.3-harbor.2-appmana.3' -o /registry ./cmd/registry
 COPY make/photon/common/verify-trust.go /tmp/verify-trust.go
@@ -41,8 +44,8 @@ RUN go mod vendor \
  && cp ../make/photon/registry/registryctl-upload-concurrency_test.go registryctl/config/appmana_upload_concurrency_test.go \
  && go test -mod=vendor -p 2 -timeout 60s -run '^TestAppmana' ./registryctl/config
 ARG GIT_COMMIT=unknown
-RUN flags="-s -w -X github.com/goharbor/harbor/src/pkg/version.ReleaseVersion=v2.15.4-appmana.5 -X github.com/goharbor/harbor/src/pkg/version.GitCommit=${GIT_COMMIT}" \
- && go run -mod=vendor -ldflags "$flags" ../make/photon/common/verify-version.go v2.15.4-appmana.5 "$GIT_COMMIT" \
+RUN flags="-s -w -X github.com/goharbor/harbor/src/pkg/version.ReleaseVersion=v2.15.4-appmana.6 -X github.com/goharbor/harbor/src/pkg/version.GitCommit=${GIT_COMMIT}" \
+ && go run -mod=vendor -ldflags "$flags" ../make/photon/common/verify-version.go v2.15.4-appmana.6 "$GIT_COMMIT" \
  && go build -mod=vendor -p 2 -trimpath -ldflags "$flags" -o /harbor_registryctl ./registryctl
 
 FROM goharbor/registry-photon:v2.15.4@sha256:dc0cb388a6445c69c8a0c406679290d2991c9698833d9e6e86a23bdfaf2f83c3 AS registry

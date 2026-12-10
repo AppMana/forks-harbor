@@ -1,0 +1,512 @@
+diff --git a/internal/storagetrace/trace.go b/internal/storagetrace/trace.go
+new file mode 100644
+index 0000000..56ab758
+--- /dev/null
++++ b/internal/storagetrace/trace.go
+@@ -0,0 +1,123 @@
++// Package storagetrace follows sampled W3C requests into the registry's S3 transport.
++package storagetrace
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"os"
++	"sync"
++	"sync/atomic"
++
++	"go.opentelemetry.io/otel"
++	"go.opentelemetry.io/otel/attribute"
++	"go.opentelemetry.io/otel/codes"
++	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
++	"go.opentelemetry.io/otel/propagation"
++	"go.opentelemetry.io/otel/sdk/resource"
++	sdktrace "go.opentelemetry.io/otel/sdk/trace"
++	"go.opentelemetry.io/otel/trace"
++)
++
++var propagator propagation.TraceContext
++var tracer = otel.Tracer("harbor.registry.storage")
++
++func Initialize(ctx context.Context) error {
++	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" && os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") == "" {
++		return nil
++	}
++	exporter, err := otlptracegrpc.New(ctx)
++	if err != nil {
++		return err
++	}
++	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithResource(resource.Default()), sdktrace.WithBatcher(exporter), sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample()))))
++	return nil
++}
++
++func Handler(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
++		if !trace.SpanContextFromContext(ctx).IsSampled() {
++			next.ServeHTTP(w, r)
++			return
++		}
++		ctx, span := tracer.Start(ctx, "registry.request", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
++		defer span.End()
++		next.ServeHTTP(w, r.WithContext(ctx))
++	})
++}
++
++// The body reader outlives RoundTrip for downloads. End each attempt when
++// its caller closes the response, preserving partial reads and retries.
++type body struct {
++	io.ReadCloser
++	bytes  atomic.Int64
++	finish func()
++	once   sync.Once
++}
++
++func (b *body) Read(p []byte) (int, error) {
++	n, err := b.ReadCloser.Read(p)
++	b.bytes.Add(int64(n))
++	return n, err
++}
++func (b *body) Close() error {
++	err := b.ReadCloser.Close()
++	if b.finish != nil {
++		b.once.Do(b.finish)
++	}
++	return err
++}
++
++type Transport struct{ Base http.RoundTripper }
++
++func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
++	base := t.Base
++	if base == nil {
++		base = http.DefaultTransport
++	}
++	if !trace.SpanContextFromContext(r.Context()).IsSampled() {
++		return base.RoundTrip(r)
++	}
++	ctx, span := tracer.Start(r.Context(), "registry.s3.request", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
++	req := r.Clone(ctx)
++	propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
++	var sent *body
++	if req.Body != nil && req.Body != http.NoBody {
++		sent = &body{ReadCloser: req.Body}
++		req.Body = sent
++	}
++	resp, err := base.RoundTrip(req)
++	finish := func() {
++		if sent != nil {
++			span.SetAttributes(attribute.Int64("http.request.body.size", sent.bytes.Load()))
++		}
++		span.End()
++	}
++	if err != nil {
++		span.SetStatus(codes.Error, "S3 transport failed")
++		finish()
++		return resp, err
++	}
++	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
++	if resp.StatusCode >= 400 {
++		span.SetStatus(codes.Error, "S3 response error")
++	}
++	received := &body{ReadCloser: resp.Body}
++	received.finish = func() {
++		span.SetAttributes(attribute.Int64("http.response.body.size", received.bytes.Load()))
++		finish()
++	}
++	resp.Body = received
++	return resp, nil
++}
++
++func (t Transport) CloseIdleConnections() {
++	base := t.Base
++	if base == nil {
++		base = http.DefaultTransport
++	}
++	if c, ok := base.(interface{ CloseIdleConnections() }); ok {
++		c.CloseIdleConnections()
++	}
++}
+diff --git a/internal/storagetrace/trace_test.go b/internal/storagetrace/trace_test.go
+new file mode 100644
+index 0000000..de10269
+--- /dev/null
++++ b/internal/storagetrace/trace_test.go
+@@ -0,0 +1,58 @@
++package storagetrace
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"go.opentelemetry.io/otel"
++	"go.opentelemetry.io/otel/propagation"
++	sdktrace "go.opentelemetry.io/otel/sdk/trace"
++	"go.opentelemetry.io/otel/sdk/trace/tracetest"
++	"go.opentelemetry.io/otel/trace"
++)
++
++func TestRequestToS3(t *testing.T) {
++	recorder := tracetest.NewSpanRecorder()
++	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
++	otel.SetTracerProvider(provider)
++	defer provider.Shutdown(context.Background())
++	var remote trace.SpanContext
++	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		remote = trace.SpanContextFromContext(propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header)))
++		_, _ = io.Copy(io.Discard, r.Body)
++		_, _ = io.WriteString(w, "yes")
++	}))
++	defer s3.Close()
++	h := Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		req, _ := http.NewRequestWithContext(r.Context(), "PUT", s3.URL, strings.NewReader("chunk"))
++		resp, err := (&http.Client{Transport: Transport{}}).Do(req)
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++	}))
++	ctx, root := provider.Tracer("test").Start(context.Background(), "containerd")
++	req := httptest.NewRequest("PUT", "/registry/path?private=query", nil)
++	propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
++	h.ServeHTTP(httptest.NewRecorder(), req)
++	root.End()
++	spans := recorder.Ended()
++	if len(spans) != 3 || remote.SpanID() != spans[0].SpanContext().SpanID() || spans[0].Parent().SpanID() != spans[1].SpanContext().SpanID() || spans[1].Parent().SpanID() != root.SpanContext().SpanID() {
++		t.Fatal("broken W3C parentage")
++	}
++	attrs := map[string]int64{}
++	for _, a := range spans[0].Attributes() {
++		if strings.HasSuffix(string(a.Key), ".size") {
++			attrs[string(a.Key)] = a.Value.AsInt64()
++		}
++	}
++	if attrs["http.request.body.size"] != 5 || attrs["http.response.body.size"] != 3 {
++		t.Fatal(attrs)
++	}
++}
+diff --git a/registry/registry.go b/registry/registry.go
+index 6af7f27..600676e 100644
+--- a/registry/registry.go
++++ b/registry/registry.go
+@@ -5,6 +5,7 @@ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"fmt"
++	"github.com/docker/distribution/internal/storagetrace"
+ 	"io/ioutil"
+ 	"net/http"
+ 	"os"
+@@ -156,6 +157,9 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
+ 	// with uuid generation under low entropy.
+ 	uuid.Loggerf = dcontext.GetLogger(ctx).Warnf
+ 
++	if err := storagetrace.Initialize(ctx); err != nil {
++		return nil, err
++	}
+ 	app := handlers.NewApp(ctx, config)
+ 	// TODO(aaronl): The global scope of the health checks means NewRegistry
+ 	// can only be called once per process.
+@@ -169,7 +173,7 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
+ 	}
+ 
+ 	server := &http.Server{
+-		Handler: handler,
++		Handler: storagetrace.Handler(handler),
+ 	}
+ 
+ 	return &Registry{
+diff --git a/registry/storage/driver/s3-aws/s3.go b/registry/storage/driver/s3-aws/s3.go
+index afbd2ff..2ef337f 100644
+--- a/registry/storage/driver/s3-aws/s3.go
++++ b/registry/storage/driver/s3-aws/s3.go
+@@ -16,6 +16,7 @@ import (
+ 	"context"
+ 	"crypto/tls"
+ 	"fmt"
++	"github.com/docker/distribution/internal/storagetrace"
+ 	"io"
+ 	"io/ioutil"
+ 	"math"
+@@ -472,6 +473,9 @@ func New(params DriverParameters) (*Driver, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to create new session with aws config: %v", err)
+ 	}
++	clientCopy := *sess.Config.HTTPClient
++	clientCopy.Transport = storagetrace.Transport{Base: clientCopy.Transport}
++	sess.Config.HTTPClient = &clientCopy
+ 	s3obj := s3.New(sess)
+ 
+ 	// enable S3 compatible signature v2 signing instead
+@@ -536,7 +540,7 @@ func (d *driver) GetContent(ctx context.Context, path string) ([]byte, error) {
+ 
+ // PutContent stores the []byte content at a location designated by "path".
+ func (d *driver) PutContent(ctx context.Context, path string, contents []byte) error {
+-	_, err := d.S3.PutObject(&s3.PutObjectInput{
++	_, err := d.S3.PutObjectWithContext(context.WithoutCancel(ctx), &s3.PutObjectInput{
+ 		Bucket:               aws.String(d.Bucket),
+ 		Key:                  aws.String(d.s3Path(path)),
+ 		ContentType:          d.getContentType(),
+@@ -552,7 +556,7 @@ func (d *driver) PutContent(ctx context.Context, path string, contents []byte) e
+ // Reader retrieves an io.ReadCloser for the content stored at "path" with a
+ // given byte offset.
+ func (d *driver) Reader(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+-	resp, err := d.S3.GetObject(&s3.GetObjectInput{
++	resp, err := d.S3.GetObjectWithContext(context.WithoutCancel(ctx), &s3.GetObjectInput{
+ 		Bucket: aws.String(d.Bucket),
+ 		Key:    aws.String(d.s3Path(path)),
+ 		Range:  aws.String("bytes=" + strconv.FormatInt(offset, 10) + "-"),
+@@ -574,7 +578,7 @@ func (d *driver) Writer(ctx context.Context, path string, appendParam bool) (sto
+ 	key := d.s3Path(path)
+ 	if !appendParam {
+ 		// TODO (brianbland): cancel other uploads at this path
+-		resp, err := d.S3.CreateMultipartUpload(&s3.CreateMultipartUploadInput{
++		resp, err := d.S3.CreateMultipartUploadWithContext(context.WithoutCancel(ctx), &s3.CreateMultipartUploadInput{
+ 			Bucket:               aws.String(d.Bucket),
+ 			Key:                  aws.String(key),
+ 			ContentType:          d.getContentType(),
+@@ -586,9 +590,9 @@ func (d *driver) Writer(ctx context.Context, path string, appendParam bool) (sto
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return d.newWriter(key, *resp.UploadId, nil), nil
++		return d.newWriter(ctx, key, *resp.UploadId, nil), nil
+ 	}
+-	resp, err := d.S3.ListMultipartUploads(&s3.ListMultipartUploadsInput{
++	resp, err := d.S3.ListMultipartUploadsWithContext(context.WithoutCancel(ctx), &s3.ListMultipartUploadsInput{
+ 		Bucket: aws.String(d.Bucket),
+ 		Prefix: aws.String(key),
+ 	})
+@@ -600,7 +604,7 @@ func (d *driver) Writer(ctx context.Context, path string, appendParam bool) (sto
+ 		if key != *multi.Key {
+ 			continue
+ 		}
+-		resp, err := d.S3.ListParts(&s3.ListPartsInput{
++		resp, err := d.S3.ListPartsWithContext(context.WithoutCancel(ctx), &s3.ListPartsInput{
+ 			Bucket:   aws.String(d.Bucket),
+ 			Key:      aws.String(key),
+ 			UploadId: multi.UploadId,
+@@ -610,7 +614,7 @@ func (d *driver) Writer(ctx context.Context, path string, appendParam bool) (sto
+ 		}
+ 		allParts = append(allParts, resp.Parts...)
+ 		for *resp.IsTruncated {
+-			resp, err = d.S3.ListParts(&s3.ListPartsInput{
++			resp, err = d.S3.ListPartsWithContext(context.WithoutCancel(ctx), &s3.ListPartsInput{
+ 				Bucket:           aws.String(d.Bucket),
+ 				Key:              aws.String(key),
+ 				UploadId:         multi.UploadId,
+@@ -621,7 +625,7 @@ func (d *driver) Writer(ctx context.Context, path string, appendParam bool) (sto
+ 			}
+ 			allParts = append(allParts, resp.Parts...)
+ 		}
+-		return d.newWriter(key, *multi.UploadId, allParts), nil
++		return d.newWriter(ctx, key, *multi.UploadId, allParts), nil
+ 	}
+ 	return nil, storagedriver.PathNotFoundError{Path: path}
+ }
+@@ -629,7 +633,7 @@ func (d *driver) Writer(ctx context.Context, path string, appendParam bool) (sto
+ // Stat retrieves the FileInfo for the given path, including the current size
+ // in bytes and the creation time.
+ func (d *driver) Stat(ctx context.Context, path string) (storagedriver.FileInfo, error) {
+-	resp, err := d.S3.ListObjects(&s3.ListObjectsInput{
++	resp, err := d.S3.ListObjectsWithContext(context.WithoutCancel(ctx), &s3.ListObjectsInput{
+ 		Bucket:  aws.String(d.Bucket),
+ 		Prefix:  aws.String(d.s3Path(path)),
+ 		MaxKeys: aws.Int64(1),
+@@ -674,7 +678,7 @@ func (d *driver) List(ctx context.Context, opath string) ([]string, error) {
+ 		prefix = "/"
+ 	}
+ 
+-	resp, err := d.S3.ListObjects(&s3.ListObjectsInput{
++	resp, err := d.S3.ListObjectsWithContext(context.WithoutCancel(ctx), &s3.ListObjectsInput{
+ 		Bucket:    aws.String(d.Bucket),
+ 		Prefix:    aws.String(d.s3Path(path)),
+ 		Delimiter: aws.String("/"),
+@@ -698,7 +702,7 @@ func (d *driver) List(ctx context.Context, opath string) ([]string, error) {
+ 		}
+ 
+ 		if *resp.IsTruncated {
+-			resp, err = d.S3.ListObjects(&s3.ListObjectsInput{
++			resp, err = d.S3.ListObjectsWithContext(context.WithoutCancel(ctx), &s3.ListObjectsInput{
+ 				Bucket:    aws.String(d.Bucket),
+ 				Prefix:    aws.String(d.s3Path(path)),
+ 				Delimiter: aws.String("/"),
+@@ -748,7 +752,7 @@ func (d *driver) copy(ctx context.Context, sourcePath string, destPath string) e
+ 	}
+ 
+ 	if fileInfo.Size() <= d.MultipartCopyThresholdSize {
+-		_, err := d.S3.CopyObject(&s3.CopyObjectInput{
++		_, err := d.S3.CopyObjectWithContext(context.WithoutCancel(ctx), &s3.CopyObjectInput{
+ 			Bucket:               aws.String(d.Bucket),
+ 			Key:                  aws.String(d.s3Path(destPath)),
+ 			ContentType:          d.getContentType(),
+@@ -764,7 +768,7 @@ func (d *driver) copy(ctx context.Context, sourcePath string, destPath string) e
+ 		return nil
+ 	}
+ 
+-	createResp, err := d.S3.CreateMultipartUpload(&s3.CreateMultipartUploadInput{
++	createResp, err := d.S3.CreateMultipartUploadWithContext(context.WithoutCancel(ctx), &s3.CreateMultipartUploadInput{
+ 		Bucket:               aws.String(d.Bucket),
+ 		Key:                  aws.String(d.s3Path(destPath)),
+ 		ContentType:          d.getContentType(),
+@@ -791,7 +795,7 @@ func (d *driver) copy(ctx context.Context, sourcePath string, destPath string) e
+ 			if lastByte >= fileInfo.Size() {
+ 				lastByte = fileInfo.Size() - 1
+ 			}
+-			uploadResp, err := d.S3.UploadPartCopy(&s3.UploadPartCopyInput{
++			uploadResp, err := d.S3.UploadPartCopyWithContext(context.WithoutCancel(ctx), &s3.UploadPartCopyInput{
+ 				Bucket:          aws.String(d.Bucket),
+ 				CopySource:      aws.String(d.Bucket + "/" + d.s3Path(sourcePath)),
+ 				Key:             aws.String(d.s3Path(destPath)),
+@@ -817,7 +821,7 @@ func (d *driver) copy(ctx context.Context, sourcePath string, destPath string) e
+ 		}
+ 	}
+ 
+-	_, err = d.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
++	_, err = d.S3.CompleteMultipartUploadWithContext(context.WithoutCancel(ctx), &s3.CompleteMultipartUploadInput{
+ 		Bucket:          aws.String(d.Bucket),
+ 		Key:             aws.String(d.s3Path(destPath)),
+ 		UploadId:        createResp.UploadId,
+@@ -845,7 +849,7 @@ func (d *driver) Delete(ctx context.Context, path string) error {
+ ListLoop:
+ 	for {
+ 		// list all the objects
+-		resp, err := d.S3.ListObjects(listObjectsInput)
++		resp, err := d.S3.ListObjectsWithContext(context.WithoutCancel(ctx), listObjectsInput)
+ 
+ 		// resp.Contents can only be empty on the first call
+ 		// if there were no more results to return after the first call, resp.IsTruncated would have been false
+@@ -877,7 +881,7 @@ ListLoop:
+ 	// need to chunk objects into groups of 1000 per s3 restrictions
+ 	total := len(s3Objects)
+ 	for i := 0; i < total; i += 1000 {
+-		_, err := d.S3.DeleteObjects(&s3.DeleteObjectsInput{
++		_, err := d.S3.DeleteObjectsWithContext(context.WithoutCancel(ctx), &s3.DeleteObjectsInput{
+ 			Bucket: aws.String(d.Bucket),
+ 			Delete: &s3.Delete{
+ 				Objects: s3Objects[i:min(i+1000, total)],
+@@ -1130,6 +1134,7 @@ func (d *driver) getStorageClass() *string {
+ // Up to MultipartUploadMaxConcurrency full parts upload at once while Write
+ // reads on; Close, Commit and Cancel wait for them.
+ type writer struct {
++	ctx         context.Context
+ 	driver      *driver
+ 	key         string
+ 	uploadID    string
+@@ -1148,12 +1153,13 @@ type writer struct {
+ 	uploadErr error
+ }
+ 
+-func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
++func (d *driver) newWriter(ctx context.Context, key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
+ 	var size int64
+ 	for _, part := range parts {
+ 		size += *part.Size
+ 	}
+ 	return &writer{
++		ctx:      context.WithoutCancel(ctx),
+ 		driver:   d,
+ 		key:      key,
+ 		uploadID: uploadID,
+@@ -1163,6 +1169,14 @@ func (d *driver) newWriter(key, uploadID string, parts []*s3.Part) storagedriver
+ 	}
+ }
+ 
++// Tests and older internal callers may construct a writer directly.
++func (w *writer) traceContext() context.Context {
++	if w.ctx != nil {
++		return w.ctx
++	}
++	return context.Background()
++}
++
+ type completedParts []*s3.CompletedPart
+ 
+ func (a completedParts) Len() int           { return len(a) }
+@@ -1195,7 +1209,7 @@ func (w *writer) Write(p []byte) (int, error) {
+ 
+ 		sort.Sort(completedUploadedParts)
+ 
+-		_, err := w.driver.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
++		_, err := w.driver.S3.CompleteMultipartUploadWithContext(w.traceContext(), &s3.CompleteMultipartUploadInput{
+ 			Bucket:   aws.String(w.driver.Bucket),
+ 			Key:      aws.String(w.key),
+ 			UploadId: aws.String(w.uploadID),
+@@ -1204,7 +1218,7 @@ func (w *writer) Write(p []byte) (int, error) {
+ 			},
+ 		})
+ 		if err != nil {
+-			w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
++			w.driver.S3.AbortMultipartUploadWithContext(w.traceContext(), &s3.AbortMultipartUploadInput{
+ 				Bucket:   aws.String(w.driver.Bucket),
+ 				Key:      aws.String(w.key),
+ 				UploadId: aws.String(w.uploadID),
+@@ -1212,7 +1226,7 @@ func (w *writer) Write(p []byte) (int, error) {
+ 			return 0, err
+ 		}
+ 
+-		resp, err := w.driver.S3.CreateMultipartUpload(&s3.CreateMultipartUploadInput{
++		resp, err := w.driver.S3.CreateMultipartUploadWithContext(w.traceContext(), &s3.CreateMultipartUploadInput{
+ 			Bucket:               aws.String(w.driver.Bucket),
+ 			Key:                  aws.String(w.key),
+ 			ContentType:          w.driver.getContentType(),
+@@ -1228,7 +1242,7 @@ func (w *writer) Write(p []byte) (int, error) {
+ 		// If the entire written file is smaller than minChunkSize, we need to make
+ 		// a new part from scratch :double sad face:
+ 		if w.size < minChunkSize {
+-			resp, err := w.driver.S3.GetObject(&s3.GetObjectInput{
++			resp, err := w.driver.S3.GetObjectWithContext(w.traceContext(), &s3.GetObjectInput{
+ 				Bucket: aws.String(w.driver.Bucket),
+ 				Key:    aws.String(w.key),
+ 			})
+@@ -1243,7 +1257,7 @@ func (w *writer) Write(p []byte) (int, error) {
+ 			}
+ 		} else {
+ 			// Otherwise we can use the old file as the new first part
+-			copyPartResp, err := w.driver.S3.UploadPartCopy(&s3.UploadPartCopyInput{
++			copyPartResp, err := w.driver.S3.UploadPartCopyWithContext(w.traceContext(), &s3.UploadPartCopyInput{
+ 				Bucket:     aws.String(w.driver.Bucket),
+ 				CopySource: aws.String(w.driver.Bucket + "/" + w.key),
+ 				Key:        aws.String(w.key),
+@@ -1324,7 +1338,7 @@ func (w *writer) Cancel() error {
+ 	}
+ 	w.cancelled = true
+ 	w.wait()
+-	_, err := w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
++	_, err := w.driver.S3.AbortMultipartUploadWithContext(w.traceContext(), &s3.AbortMultipartUploadInput{
+ 		Bucket:   aws.String(w.driver.Bucket),
+ 		Key:      aws.String(w.key),
+ 		UploadId: aws.String(w.uploadID),
+@@ -1359,7 +1373,7 @@ func (w *writer) Commit() error {
+ 
+ 	sort.Sort(completedUploadedParts)
+ 
+-	_, err = w.driver.S3.CompleteMultipartUpload(&s3.CompleteMultipartUploadInput{
++	_, err = w.driver.S3.CompleteMultipartUploadWithContext(w.traceContext(), &s3.CompleteMultipartUploadInput{
+ 		Bucket:   aws.String(w.driver.Bucket),
+ 		Key:      aws.String(w.key),
+ 		UploadId: aws.String(w.uploadID),
+@@ -1368,7 +1382,7 @@ func (w *writer) Commit() error {
+ 		},
+ 	})
+ 	if err != nil {
+-		w.driver.S3.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
++		w.driver.S3.AbortMultipartUploadWithContext(w.traceContext(), &s3.AbortMultipartUploadInput{
+ 			Bucket:   aws.String(w.driver.Bucket),
+ 			Key:      aws.String(w.key),
+ 			UploadId: aws.String(w.uploadID),
+@@ -1407,7 +1421,7 @@ func (w *writer) flushPart() error {
+ 	go func() {
+ 		defer w.uploads.Done()
+ 		defer func() { <-w.slots }()
+-		resp, err := w.driver.S3.UploadPart(&s3.UploadPartInput{
++		resp, err := w.driver.S3.UploadPartWithContext(w.traceContext(), &s3.UploadPartInput{
+ 			Bucket:     aws.String(w.driver.Bucket),
+ 			Key:        aws.String(w.key),
+ 			PartNumber: partNumber,
