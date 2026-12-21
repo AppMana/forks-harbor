@@ -5,10 +5,10 @@ COPY src/portal ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --no-optional --no-audit --no-fund
 RUN npm run postinstall && npm run generate-build-timestamp
 RUN node --max_old_space_size=4096 node_modules/@angular/cli/bin/ng build --configuration production
-FROM golang:1.27.3-bookworm@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5 AS trust-check
+FROM golang:1.27.5-bookworm@sha256:d0734662b38262ef9459e5e277c06ecc8764b0e0fe423832aad928f1be565a65 AS trust-check
 COPY make/photon/common/verify-trust.go /src/verify-trust.go
 RUN CGO_ENABLED=0 go build -o /verify-trust /src/verify-trust.go
-FROM goharbor/harbor-portal:v2.15.4@sha256:01edf478505b21dba23a83c095f6ecac0c1e705690093edbab41e9a4d6754a75
+FROM goharbor/harbor-portal:v2.15.5@sha256:30cae17b1d46d371ed6447ceda12a7ad3ce411fe60f19864d8bf9a9e59ea55b6
 USER root
 RUN tdnf upgrade -y && tdnf clean all
 COPY --from=trust-check /verify-trust /tmp/verify-trust

@@ -1,15 +1,15 @@
-FROM golang:1.27.3-bookworm@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5 AS build
+FROM golang:1.27.5-bookworm@sha256:d0734662b38262ef9459e5e277c06ecc8764b0e0fe423832aad928f1be565a65 AS build
 ENV GOTOOLCHAIN=local GOMAXPROCS=2
 WORKDIR /harbor
 COPY . .
 WORKDIR /harbor/src
 RUN go run github.com/go-swagger/go-swagger/cmd/swagger@v0.33.1 generate server --template-dir=../tools/swagger/templates --exclude-main --additional-initialism=CVE --additional-initialism=GC --additional-initialism=OIDC -f ../api/v2.0/swagger.yaml -A harbor --target server/v2.0
 ARG GIT_COMMIT=unknown
-RUN flags="-w -s -X github.com/goharbor/harbor/src/pkg/version.GitCommit=${GIT_COMMIT} -X github.com/goharbor/harbor/src/pkg/version.ReleaseVersion=v2.15.4-appmana.6" \
- && go run -ldflags "$flags" ../make/photon/common/verify-version.go v2.15.4-appmana.6 "$GIT_COMMIT" \
+RUN flags="-w -s -X github.com/goharbor/harbor/src/pkg/version.GitCommit=${GIT_COMMIT} -X github.com/goharbor/harbor/src/pkg/version.ReleaseVersion=v2.15.5-appmana.1" \
+ && go run -ldflags "$flags" ../make/photon/common/verify-version.go v2.15.5-appmana.1 "$GIT_COMMIT" \
  && CGO_ENABLED=0 go build -trimpath -ldflags "$flags" -o /harbor_core ./core
 RUN CGO_ENABLED=0 go build -o /verify-trust ../make/photon/common/verify-trust.go
-FROM goharbor/harbor-core:v2.15.4@sha256:7d2ba5304a729887cdec7cb222a82b500278423de230ae5150c386a6c332b112
+FROM goharbor/harbor-core:v2.15.5@sha256:5644d353661de160aca165b61a04228bdbcacc9c622dac64900ad3ce9166cdef
 USER root
 RUN tdnf upgrade -y && tdnf clean all \
  && chown harbor:harbor /etc/pki/tls/certs/ca-bundle.crt \

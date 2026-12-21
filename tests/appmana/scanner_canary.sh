@@ -20,8 +20,8 @@ curl --fail --silent --show-error "http://127.0.0.1:$port/probe/ready"
 curl --fail --silent --show-error "http://127.0.0.1:$port/api/v1/metadata" | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
-assert d["scanner"]["version"].lstrip("v") == "0.76.1", d["scanner"]
-assert d["properties"]["org.label-schema.version"] == "0.39.1-appmana.1"
+assert d["scanner"]["version"].lstrip("v") == "0.76.2", d["scanner"]
+assert d["properties"]["org.label-schema.version"] == "0.40.1-appmana.1"
 assert len(d["capabilities"]) >= 2
 print("Scanner normal entrypoint, health, readiness, and version metadata passed")
 '

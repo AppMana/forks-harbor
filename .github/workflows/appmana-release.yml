@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE: v2.15.4-appmana.6
+  RELEASE: v2.15.5-appmana.1
   GOTOOLCHAIN: local
   GOMAXPROCS: 2
 
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.27.3
+          go-version: 1.27.5
           cache-dependency-path: src/go.sum
       - name: Generate API and test compatibility
         working-directory: src
@@ -93,7 +93,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.27.3
+          go-version: 1.27.5
           cache-dependency-path: src/go.sum
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build release image
@@ -118,16 +118,16 @@ jobs:
           go run make/photon/common/verify-trust.go /tmp/runtime-ca.pem
           if [[ -n "$BINARY" ]]; then
             docker cp "$container:$BINARY" /tmp/runtime-binary
-            go version /tmp/runtime-binary | grep -F 'go1.27.3'
+            go version /tmp/runtime-binary | grep -F 'go1.27.5'
           fi
           if [[ "$COMPONENT" == registryctl ]]; then
             docker cp "$container:/usr/bin/registry_DO_NOT_USE_GC" /tmp/registry-binary
-            go version /tmp/registry-binary | grep -F 'go1.27.3'
+            go version /tmp/registry-binary | grep -F 'go1.27.5'
           fi
           if [[ "$COMPONENT" == trivy ]]; then
             docker cp "$container:/usr/local/bin/trivy" /tmp/trivy-binary
             go version /tmp/trivy-binary | grep -F 'go1.27.3'
-            docker run --rm --entrypoint /usr/local/bin/trivy "$image" --version | grep -F '0.76.1'
+            docker run --rm --entrypoint /usr/local/bin/trivy "$image" --version | grep -F '0.76.2'
           fi
           if [[ -n "$CERT_SCRIPT" ]]; then
             docker run --rm --entrypoint /bin/sh "$image" -ec 'test -w /etc/pki/tls/certs/ca-bundle.crt; "$1"' sh "$CERT_SCRIPT"
